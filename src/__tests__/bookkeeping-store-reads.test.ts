@@ -128,6 +128,25 @@ it("hydrates only the addressed winner; generation snapshots never read history"
   } finally { prepare.mockRestore() }
 })
 
+it("leaves a busy read inside an outer read to that read's retry, not to a degraded result", async () => {
+  seed({ key: entry() })
+  await migrate()
+  const db = connectionFor(directory).db!
+  const original = db.prepare.bind(db)
+  let refused = 0
+  const prepare = spyOn(db, "prepare").mockImplementation((sql: string) => {
+    if (refused === 0 && /mapping/i.test(sql)) {
+      refused++
+      throw Object.assign(new Error("database is locked"), { code: "SQLITE_BUSY" })
+    }
+    return original(sql)
+  })
+  try {
+    expect(withStoreRead(directory, () => mappings.lookupSharedSessionResult(directory, "key")).status).toBe("found")
+    expect(refused).toBe(1)
+  } finally { prepare.mockRestore() }
+})
+
 it("preserves Object.entries numeric/string order across updates and delete/reinsert", async () => {
   seed({ z: entry(), "4294967295": entry(), "01": entry(), "2": entry(), "0": entry(), a: entry() })
   const expected = legacy.lookupSharedSessionByClaudeIdResult("claude")

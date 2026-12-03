@@ -1,4 +1,5 @@
 /** Addressed SQL reads; only the winning mapping's history is hydrated. */
+import { busy, connectionFor } from "./connection"
 import { LOOKUP_CLAUDE_SQL, readMapping, readMappingGeneration } from "./mappings"
 import { withStoreRead } from "./storeScope"
 import type { BookkeepingReader } from "./types"
@@ -20,16 +21,19 @@ export function readSharedSessionByClaudeId(reader: BookkeepingReader, id: strin
 }
 
 export function lookupSharedSessionResult(directory: string, key: string): SharedSessionLookupResult {
-  return lookup(() => withStoreRead(directory, (reader) => readSharedSession(reader, key)))
+  return lookup(directory, () => withStoreRead(directory, (reader) => readSharedSession(reader, key)))
 }
 
 export function lookupSharedSessionByClaudeIdResult(directory: string, id: string): SharedSessionLookupResult {
-  return lookup(() => withStoreRead(directory, (reader) => readSharedSessionByClaudeId(reader, id)))
+  return lookup(directory, () => withStoreRead(directory, (reader) => readSharedSessionByClaudeId(reader, id)))
 }
 
-function lookup(operation: () => SharedSessionLookupResult): SharedSessionLookupResult {
+function lookup(directory: string, operation: () => SharedSessionLookupResult): SharedSessionLookupResult {
   try { return operation() }
   catch (error) {
+    // Joined to an outer read, a busy belongs to that read's bounded retry; a status:error
+    // here would send the caller to its in-memory fallback instead.
+    if (busy(error) && connectionFor(directory).scope) throw error
     const normalized = error instanceof Error ? error : new Error(String(error))
     console.error("[sessionStore] read failed:", normalized.message)
     return { status: "error", error: normalized }

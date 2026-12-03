@@ -541,7 +541,8 @@ it("defers WAL checkpoint to maintenance and reserves file shrink for explicit o
   expect(statSync(handle.path + "-wal").size).toBe(walGrown)
   // The first commit after a complete checkpoint restarts the WAL and trims it to journal_size_limit.
   withBookkeepingWrite(directory, { scope: "store" }, (tx) => tx.run("INSERT INTO fence_slots VALUES('store','trim',1)"))
-  expect(statSync(handle.path + "-wal").size).toBeLessThanOrEqual(4 * 1024 * 1024)
+  // Exactly the limit: Bun's SQLite would trim to its own 32 KiB default, Node's never.
+  expect(statSync(handle.path + "-wal").size).toBe(4 * 1024 * 1024)
   expect(() => checkpointBookkeepingOffline(directory, "TRUNCATE")).toThrow("exclusive maintenance")
   handle.close()
   const guard = acquireMaintenanceGuard(directory)
