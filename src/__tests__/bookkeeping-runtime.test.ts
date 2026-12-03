@@ -44,6 +44,7 @@ it("requires explicit initialization for synchronous embedders and validates the
   expect(() => retainProxyBookkeeping()).toThrow("initializeSessionBookkeeping")
   expect(() => bookkeepingMode({ MERIDIAN_BOOKKEEPING: "typo" })).toThrow("json or sqlite")
   expect(bookkeepingMode({})).toBe("json")
+  expect(bookkeepingMode({ MERIDIAN_BOOKKEEPING: "" })).toBe("json")
 })
 
 it("installs both complete ports and retains the connection until the last owner closes", async () => {

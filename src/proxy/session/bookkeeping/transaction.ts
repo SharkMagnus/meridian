@@ -312,10 +312,23 @@ export function withBookkeepingWriteAsync<T>(
 export function withBookkeepingRead<T>(directory: string, callback: (reader: BookkeepingReader) => T): T {
   const connection = addressed(directory)
   if (active) return synchronous(() => callback(active!.reader))
-  recover(connection)
-  executeTransaction(connection, "BEGIN")
-  return runStarted(connection, {}, (tx) => callback({ get: tx.get, all: tx.all }), true)
+  // With busy_timeout=0 a WAL reader is refused only while another process runs WAL
+  // recovery, which is short. Reads are synchronous, so the wait blocks; keep it bounded.
+  const deadline = performance.now() + READ_BUSY_BUDGET_MS
+  while (true) {
+    try {
+      recover(connection)
+      executeTransaction(connection, "BEGIN")
+      return runStarted(connection, {}, (tx) => callback({ get: tx.get, all: tx.all }), true)
+    } catch (error) {
+      if (!busy(error) || performance.now() >= deadline) throw error
+      Atomics.wait(readBusyWait, 0, 0, READ_BUSY_RETRY_MS)
+    }
+  }
 }
+const READ_BUSY_BUDGET_MS = 1000
+const READ_BUSY_RETRY_MS = 25
+const readBusyWait = new Int32Array(new SharedArrayBuffer(4))
 
 export interface BookkeepingCheckpoint {
   busy: number

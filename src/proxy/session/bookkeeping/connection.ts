@@ -130,7 +130,7 @@ export function getRow(db: NativeDatabase, sql: string, parameters: SqlValue[]):
 export function assertRead(sql: string): void {
   assertSingleStatement(sql)
   const pragmas =
-    "journal_mode|synchronous|foreign_keys|busy_timeout|wal_autocheckpoint|user_version|application_id"
+    "journal_mode|synchronous|foreign_keys|busy_timeout|wal_autocheckpoint|journal_size_limit|user_version|application_id"
   if (
     !/^\s*(SELECT\b|EXPLAIN QUERY PLAN\b)/i.test(sql) &&
     !new RegExp(`^\\s*PRAGMA (${pragmas})\\s*$`, "i").test(sql)
@@ -145,6 +145,8 @@ function pragmas(db: NativeDatabase, journal: "WAL" | "DELETE"): void {
   const values = [
     ["busy_timeout=0", 0],
     ["wal_autocheckpoint=0", 0],
+    // Without a limit a reset WAL keeps its high-water size on disk.
+    ["journal_size_limit=4194304", 4194304],
     ["foreign_keys=ON", 1],
     [`journal_mode=${journal}`, journal.toLowerCase()],
     ["synchronous=FULL", 2],

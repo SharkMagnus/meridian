@@ -491,6 +491,30 @@ it("retains a multi-SELECT snapshot while a second process commits between reads
   ])
 })
 
+it("retries a read refused as busy within a bounded wait, and nothing else", () => {
+  const busyError = () => Object.assign(new Error("database is locked"), { code: "SQLITE_BUSY" })
+  let calls = 0
+  expect(withBookkeepingRead(directory, (reader) => {
+    if (++calls < 3) throw busyError()
+    return reader.get("SELECT 1 AS one")?.one
+  })).toBe(1)
+  expect(calls).toBe(3)
+
+  calls = 0
+  expect(() => withBookkeepingRead(directory, () => {
+    calls++
+    throw new Error("not busy")
+  })).toThrow("not busy")
+  expect(calls).toBe(1)
+
+  const started = performance.now()
+  expect(() => withBookkeepingRead(directory, () => { throw busyError() })).toThrow("database is locked")
+  const waited = performance.now() - started
+  expect(waited).toBeGreaterThanOrEqual(900)
+  expect(waited).toBeLessThan(3000)
+  expect(handle.reader.get("SELECT 1 AS one")?.one).toBe(1)
+})
+
 it("defers WAL checkpoint to maintenance and reserves file shrink for explicit offline TRUNCATE", () => {
   const initial = statSync(handle.path).size
   const walBefore = statSync(handle.path + "-wal").size
@@ -515,6 +539,9 @@ it("defers WAL checkpoint to maintenance and reserves file shrink for explicit o
   expect(result.checkpointed).toBe(result.log)
   expect(statSync(handle.path).size).toBeGreaterThan(initial)
   expect(statSync(handle.path + "-wal").size).toBe(walGrown)
+  // The first commit after a complete checkpoint restarts the WAL and trims it to journal_size_limit.
+  withBookkeepingWrite(directory, { scope: "store" }, (tx) => tx.run("INSERT INTO fence_slots VALUES('store','trim',1)"))
+  expect(statSync(handle.path + "-wal").size).toBeLessThanOrEqual(4 * 1024 * 1024)
   expect(() => checkpointBookkeepingOffline(directory, "TRUNCATE")).toThrow("exclusive maintenance")
   handle.close()
   const guard = acquireMaintenanceGuard(directory)

@@ -1912,7 +1912,7 @@ Git-less archives retain their uncertified build path.
 
 Set `MERIDIAN_BOOKKEEPING=sqlite` to explicitly use SQLite for both transcript
 lifecycle and cross-proxy session mappings. The default is `json` for existing
-installations. `MERIDIAN_SESSION_DIR` selects the shared private directory.
+installations; an empty value counts as unset. `MERIDIAN_SESSION_DIR` selects the shared private directory.
 Once a directory contains SQLite or active maintenance journals, JSON startup
 refuses it rather than creating a second authority. Never remove lock barriers
 by hand.
@@ -1932,7 +1932,8 @@ qualified Node runtime is the direct option. Node 22 may print its standard
 experimental SQLite notice on stderr; structured command results remain on stdout.
 
 SQLite uses `session-bookkeeping.sqlite`, WAL, `synchronous=FULL`, foreign keys,
-`busy_timeout=0` and disabled automatic checkpoints. Use a local filesystem
+`busy_timeout=0`, disabled automatic checkpoints and a 4 MiB `journal_size_limit`,
+so a reset WAL does not keep its peak size on disk. Use a local filesystem
 with working SQLite locks: Linux ext2/3/4, xfs, btrfs or tmpfs; macOS APFS.
 HFS/HFS+ and native Windows are outside the verified filesystem set and refuse
 normal SQLite initialization; the default JSON backend remains available.

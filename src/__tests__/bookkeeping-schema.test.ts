@@ -107,6 +107,7 @@ it("opens private FULL/WAL/foreign-key database and reuses canonical directory i
   expect(handle.reader.get("PRAGMA foreign_keys")?.foreign_keys).toBe(1)
   expect(handle.reader.get("PRAGMA busy_timeout")?.timeout).toBe(0)
   expect(handle.reader.get("PRAGMA wal_autocheckpoint")?.wal_autocheckpoint).toBe(0)
+  expect(handle.reader.get("PRAGMA journal_size_limit")?.journal_size_limit).toBe(4194304)
   for (const suffix of ["", "-wal", "-shm"]) expect(statSync(handle.path + suffix).mode & 0o777).toBe(0o600)
   expect(statSync(directory).mode & 0o777).toBe(0o700)
   const alias = join(directory, "alias")

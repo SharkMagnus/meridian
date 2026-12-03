@@ -22,7 +22,8 @@ export type BookkeepingMode = "json" | "sqlite"
 
 /** Explicit operator selection. A migrated directory can never fall back to JSON. */
 export function bookkeepingMode(env: NodeJS.ProcessEnv = process.env): BookkeepingMode {
-  const value = env.MERIDIAN_BOOKKEEPING ?? "json"
+  // Empty counts as unset: compose interpolates an unset variable to "".
+  const value = env.MERIDIAN_BOOKKEEPING || "json"
   if (value !== "json" && value !== "sqlite") throw new TypeError("MERIDIAN_BOOKKEEPING must be json or sqlite")
   return value
 }

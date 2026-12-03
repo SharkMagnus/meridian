@@ -587,6 +587,8 @@ outcomes retain the turn fence and never authorize abandonment of that fork.
 
 Native SQLite `busy_timeout=0` prevents synchronous lock waits. A bounded local
 FIFO retries BEGIN asynchronously, while SQLite serializes different processes.
+A read refused as busy (another process recovering the WAL) retries
+synchronously for at most one second.
 Read scopes use one snapshot and bypass in-memory authority. Maintenance uses
 bounded pages and PASSIVE checkpoints; explicit offline commands own migration,
 export and TRUNCATE. See [configuration](docs/configuration.md#sqlite-session-bookkeeping)
