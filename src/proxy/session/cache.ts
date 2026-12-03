@@ -349,11 +349,24 @@ export function rollbackPrioritySessionPublication(
 function classifyLineage(
   state: SessionState,
   messages: Array<{ role: string; content: any }>,
-  cacheKey: string
+  cacheKey: string,
+  /** The mapping is another branch's session copied for this request
+   *  (copySessionMapping): a divergence may fork it at the last shared reply. */
+  options: { branchFork?: boolean } = {},
 ): LineageResult {
   const result = verifyLineage(state, messages, {
     compactionSurvival: process.env.MERIDIAN_COMPACTION_SURVIVAL === "1",
   })
+
+  // Settled before any verdict line, which would announce a replay that the
+  // fork then avoids.
+  const forked = options.branchFork && result.type === "diverged" ? branchForkLineage(state, messages) : undefined
+  if (forked?.type === "undo" && result.type === "diverged") {
+    const msg = `Branch fork (key=${cacheKey.slice(0, 8)}…): resuming the sibling branch's session at message ${forked.prefixOverlap - 1} instead of a fresh replay (stored verdict ${result.reason}, prefix overlap ${result.prefixOverlap || 0}/${state.messageCount}, incoming ${messages.length} msgs).`
+    console.error(`[PROXY] ${msg}`)
+    diagnosticLog.lineage(msg)
+    return forked
+  }
 
   // Said before the verdict's own line, which then reads in incoming positions.
   if (result.regrouped) {
@@ -497,16 +510,7 @@ export function lookupSession(
       })
     }
     if (!state) return { type: "diverged", reason: "not-found" }
-    const classified = classifyLineage(state, messages, sessionId)
-    const forked = options.branchFork && classified.type === "diverged"
-      ? branchForkLineage(state, messages)
-      : undefined
-    if (forked?.type === "undo") {
-      const msg = `Branch fork (key=${sessionId.slice(0, 8)}…): resuming the sibling branch's session at message ${forked.prefixOverlap - 1} instead of a fresh replay.`
-      console.error(`[PROXY] ${msg}`)
-      diagnosticLog.lineage(msg)
-    }
-    const result = forked ?? classified
+    const result = classifyLineage(state, messages, sessionId, options)
     if (result.type === "continuation" || result.type === "compaction") {
       afterSessionCacheCommit(() => { sessionCache.set(sessionId, touchSession(state)) })
     }

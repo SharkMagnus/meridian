@@ -12,7 +12,7 @@
  * Measured from the SDK calls themselves: a call without `resume` is a fresh
  * replay of the whole history; one with `resume` reads the stored session.
  */
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "bun:test"
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, spyOn } from "bun:test"
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -47,7 +47,7 @@ installMcpToolsMock(() => ({
 }))
 
 const { createProxyServer } = await import("../proxy/server")
-const { clearSessionCache, routeSessionBranch, sessionBranchKey, SESSION_BRANCH_SLOTS } = await import("../proxy/session/cache")
+const { clearSessionCache, lookupSession, routeSessionBranch, sessionBranchKey, SESSION_BRANCH_SLOTS } = await import("../proxy/session/cache")
 const { setSessionStoreDir, storeSharedSession } = await import("../proxy/sessionStore")
 const { branchForkLineage, computeLineageHash, computeMessageHashes } = await import("../proxy/session/lineage")
 
@@ -370,6 +370,23 @@ describe("routeSessionBranch", () => {
     }
     busy.add(base)
     expect(route([...head, assistant("r1"), user("sibling")])).toEqual({ key: sessionBranchKey(base, 1), source: base })
+  })
+
+  it("logs a branch fork as a fork, never as a fresh replay", async () => {
+    const parent = [...head, assistant("r1"), user("parent")]
+    await storeSharedSession(base, "sdk-parent", parent.length, computeLineageHash(parent), computeMessageHashes(parent),
+      [null, "uuid-r0", null, "uuid-r1", null, "uuid-r2"])
+    const logged = spyOn(console, "error").mockImplementation(() => {})
+    try {
+      const result = lookupSession(base, [...head, assistant("r1"), user("child"), user("more")], undefined, { branchFork: true })
+      expect(result).toMatchObject({ type: "undo", rollbackUuid: "uuid-r1" })
+      const lines = logged.mock.calls.map(call => String(call[0]))
+      expect(lines.filter(line => line.includes("fresh replay") && !line.includes("instead of a fresh replay"))).toEqual([])
+      expect(lines.filter(line => line.includes("Branch fork"))).toHaveLength(1)
+      expect(lines.find(line => line.includes("Branch fork"))).toContain("stored verdict")
+    } finally {
+      logged.mockRestore()
+    }
   })
 
   it("forks the slot sharing the most history when none continues, and never evicts it", async () => {
