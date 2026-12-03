@@ -1738,39 +1738,17 @@ async function recoverStaleLock(lockPath: string, staleMs: number): Promise<void
   }
 }
 
-interface SidecarIdentity {
-  dev: number
-  ino: number
-  mtimeMs: number
-  ctimeMs: number
-  size: number
-}
-
 // Validation hashes every resource key; repeating it on each lifecycle step
 // was the largest CPU cost of a turn's bookkeeping, all under the lifecycle
-// lock. Bytes already validated or written here are only re-parsed, since
-// callers edit their copy. Identity keying is exact for the same reason as the
-// store's document cache: every writer publishes through rename.
-let sidecarCache: (SidecarIdentity & { path: string; json: string }) | undefined
-
-function sameSidecarFile(path: string, info: SidecarIdentity): boolean {
-  return sidecarCache?.path === path
-    && sidecarCache.dev === info.dev
-    && sidecarCache.ino === info.ino
-    && sidecarCache.mtimeMs === info.mtimeMs
-    && sidecarCache.ctimeMs === info.ctimeMs
-    && sidecarCache.size === info.size
-}
-
-function cacheSidecar(path: string, info: SidecarIdentity, json: string): void {
-  const { dev, ino, mtimeMs, ctimeMs, size } = info
-  sidecarCache = { path, dev, ino, mtimeMs, ctimeMs, size, json }
-}
+// lock. Bytes equal to ones this process already validated or wrote skip it
+// and are only re-parsed, since callers edit their copy. Comparing the bytes
+// themselves stays exact whoever else writes the file, and however.
+let sidecarCache: { path: string; raw: string; json: string } | undefined
 
 async function readSidecar(path: string): Promise<SessionGcSidecar> {
-  let handle: Awaited<ReturnType<typeof open>>
+  let raw: string
   try {
-    handle = await open(path, "r")
+    raw = await readFile(path, "utf8")
   } catch (error) {
     if (hasCode(error, "ENOENT")) return {
       version: SIDECAR_VERSION,
@@ -1779,18 +1757,11 @@ async function readSidecar(path: string): Promise<SessionGcSidecar> {
     }
     throw error
   }
-  try {
-    // Identity and bytes come from one descriptor, so a rename between them
-    // cannot pair one file's identity with another file's contents.
-    const info = await handle.stat()
-    if (sameSidecarFile(path, info)) return JSON.parse(sidecarCache!.json) as SessionGcSidecar
-    const sidecar = parseLegacySidecar(await handle.readFile("utf8"), path)
-    // The validated, upgraded form, so a cache hit never skips an upgrade.
-    cacheSidecar(path, info, serializeLegacySidecar(sidecar))
-    return sidecar
-  } finally {
-    await handle.close()
-  }
+  if (sidecarCache?.path === path && sidecarCache.raw === raw) return JSON.parse(sidecarCache.json) as SessionGcSidecar
+  const sidecar = parseLegacySidecar(raw, path)
+  // The validated, upgraded form, so a hit never skips an upgrade.
+  sidecarCache = { path, raw, json: serializeLegacySidecar(sidecar) }
+  return sidecar
 }
 
 async function writeSidecar(path: string, sidecar: SessionGcSidecar): Promise<void> {
@@ -1801,15 +1772,16 @@ async function writeSidecar(path: string, sidecar: SessionGcSidecar): Promise<vo
     // Compact on purpose: machine-read only, and indentation costs ~25% of the
     // bytes and of the serialisation CPU spent under the lock.
     const json = serializeLegacySidecar(sidecar)
+    // Cached below without validation: the process trusts its own output, and
+    // the test suite checks that trust on every write.
+    if (process.env.MERIDIAN_TEST_VERIFY_SIDECAR_WRITES === "1") parseLegacySidecar(json, path)
     await handle.writeFile(json, "utf8")
     await handle.sync()
     await handle.close()
     handle = undefined
     await rename(temp, path)
+    sidecarCache = { path, raw: json, json }
     await chmod(path, 0o600)
-    // After chmod, which moves ctime. An unreadable identity only costs the
-    // next reader a full parse.
-    await stat(path).then((info) => cacheSidecar(path, info, json), () => { sidecarCache = undefined })
     // Persist the rename itself, not only the temporary file contents. This is
     // the durability boundary before the SDK may create a managed fork.
     await syncDirectoryDurably(dirname(path))
