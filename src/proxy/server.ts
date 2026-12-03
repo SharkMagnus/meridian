@@ -1204,8 +1204,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   // exempted by a per-instance token rather than a fixed header name, so the
   // exemption can never be claimed from the wire.
   const internalHopToken = randomUUID()
-  /** Branch slots routed to on the chat path whose turn lease is not yet requested. */
-  const pendingBranchRoutes = new Set<string>()
+  /** Branch slots routed to on the chat path whose turn lease is not yet requested, by request count. */
+  const pendingBranchRoutes = new Map<string, number>()
   /** Which error envelope a public route speaks. */
   type ErrorShape = "anthropic" | "openai"
   const errorEnvelope = (shape: ErrorShape, type: string, message: string) =>
@@ -12103,19 +12103,34 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       // derives this one key for parent and child alike, so the key names a
       // set of branch slots and the request takes its branch's slot: its own
       // mapping and turn lease (routeSessionBranch). Routed here, before any
-      // await, so a request arriving meanwhile sees the slot as taken.
-      if (toolLoopSessionId !== undefined) {
-        const explicitProfile = c.req.header("x-meridian-profile")?.trim()
-        // Unscoped too: a request with no profile configured runs as "default".
-        const profileIds = new Set(["default", ...getEffectiveProfiles(finalConfig.profiles).map(profile => profile.id)])
-        if (explicitProfile) profileIds.add(explicitProfile)
+      // await, so a request arriving meanwhile sees the slot as taken. A
+      // scoped subagent turn keys on `<key>#<agent>` inside (opencode
+      // getSessionId) and keeps the single key.
+      const scopedSubagent = c.req.header("x-opencode-agent-mode") === "subagent"
+        && Boolean(c.req.header("x-opencode-agent-name")?.trim())
+      if (toolLoopSessionId !== undefined && scopedSubagent) {
+        internalHeaders["x-session-affinity"] = toolLoopSessionId
+        internalHeaders[SYNTHESIZED_SESSION_HEADER] = "1"
+      } else if (toolLoopSessionId !== undefined) {
+        // The account each slot's turn runs on, as the inner hop resolves it.
+        // Pool routing picks it at dispatch, so every account's copy is read.
+        const routingMode = getRoutingMode(process.env.MERIDIAN_ROUTING ?? getSetting("routing"))
+        const pinnedProfile = c.req.header("x-meridian-profile") || undefined
+        const pool = getEffectiveProfiles(finalConfig.profiles).map(profile => profile.id)
+        const fixedProfiles = !pinnedProfile && isPoolRouting(routingMode) && pool.length > 1
+          ? pool
+          : !pinnedProfile && routingMode === "sticky"
+            ? undefined
+            : [resolveProfile(finalConfig.profiles, finalConfig.defaultProfile, pinnedProfile).id]
+        const profilesOf = (slot: string) => fixedProfiles
+          ?? [resolveProfile(finalConfig.profiles, finalConfig.defaultProfile, undefined, { routingMode, stickySessionKey: slot }).id]
         branchRoute = routeSessionBranch(
           toolLoopSessionId,
           openAiAdapter.canonicalizeMessagesForLineage?.(anthropicBody.messages) ?? anthropicBody.messages,
-          slot => [...profileIds].map(profileId => mappingKeyOn(profileId, slot)),
+          slot => profilesOf(slot).map(profileId => mappingKeyOn(profileId, slot)),
           slot => pendingBranchRoutes.has(slot) || processSessionTurns.isActive(`session:${slot}`),
         )
-        pendingBranchRoutes.add(branchRoute.key)
+        pendingBranchRoutes.set(branchRoute.key, (pendingBranchRoutes.get(branchRoute.key) ?? 0) + 1)
         internalHeaders["x-session-affinity"] = branchRoute.key
         internalHeaders[SYNTHESIZED_SESSION_HEADER] = "1"
         if (branchRoute.source) internalHeaders[SESSION_BRANCH_SOURCE_HEADER] = branchRoute.source
@@ -12140,7 +12155,11 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       internalRes = await app.fetch(internalReq)
     } finally {
       // The inner hop holds or queues for the slot's turn lease by now.
-      if (branchRoute) pendingBranchRoutes.delete(branchRoute.key)
+      if (branchRoute) {
+        const left = (pendingBranchRoutes.get(branchRoute.key) ?? 1) - 1
+        if (left > 0) pendingBranchRoutes.set(branchRoute.key, left)
+        else pendingBranchRoutes.delete(branchRoute.key)
+      }
     }
 
     if (!internalRes.ok) return relayInnerError(internalRes, "anthropic")

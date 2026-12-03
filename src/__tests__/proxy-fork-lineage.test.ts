@@ -47,7 +47,7 @@ installMcpToolsMock(() => ({
 }))
 
 const { createProxyServer } = await import("../proxy/server")
-const { clearSessionCache, routeSessionBranch, sessionBranchKey } = await import("../proxy/session/cache")
+const { clearSessionCache, routeSessionBranch, sessionBranchKey, SESSION_BRANCH_SLOTS } = await import("../proxy/session/cache")
 const { setSessionStoreDir, storeSharedSession } = await import("../proxy/sessionStore")
 const { branchForkLineage, computeLineageHash, computeMessageHashes } = await import("../proxy/session/lineage")
 
@@ -182,11 +182,25 @@ describe("forked conversations on one derived key", () => {
     }
     report("interleaved", tree.decisions)
 
-    expect(fresh(tree.decisions.parent)).toBe(0)
-    expect(fresh(tree.decisions.child)).toBeLessThanOrEqual(1)
-    // After its first request the child resumes its own session every turn.
-    expect(tree.decisions.child.slice(1).every(d => d === "resume")).toBe(true)
-    expect(tree.decisions.parent.every(d => d === "resume")).toBe(true)
+    // The child's first request forks the parent's session at the reply they
+    // share; from then on each branch resumes its own session.
+    expect(tree.decisions.parent).toEqual(["resume", "resume", "resume"])
+    expect(tree.decisions.child).toEqual(["fork", "resume", "resume"])
+  })
+
+  it("keeps both branches resumable across a restart", async () => {
+    const tree = harness("restart", () => ({}))
+    await tree.base()
+    await tree.turn("parent")
+    await tree.turn("child")
+    // A new instance: nothing in flight or pending, the mappings in the store.
+    app = createProxyServer({ port: 0, host: "127.0.0.1", silent: true }).app
+    await tree.turn("parent")
+    await tree.turn("child")
+    report("restart", tree.decisions)
+
+    expect(tree.decisions.parent).toEqual(["resume", "resume"])
+    expect(tree.decisions.child).toEqual(["fork", "resume"])
   })
 
   /** Runs `side`'s turn while the other branch's turn is still in flight. */
@@ -219,8 +233,10 @@ describe("forked conversations on one derived key", () => {
     report("overlapped", tree.decisions, crossBranchWaits)
 
     expect(crossBranchWaits).toBe(0)
-    expect(fresh(tree.decisions.parent)).toBe(0)
-    expect(fresh(tree.decisions.child)).toBeLessThanOrEqual(1)
+    // The child's first turn takes the shared head, so the parent's turn that
+    // lands meanwhile resumes that head from a copy: nobody forks or replays.
+    expect(tree.decisions.parent).toEqual(["resume", "resume", "resume"])
+    expect(tree.decisions.child).toEqual(["resume", "resume", "resume", "resume"])
   })
 
   it("a distinct x-session-affinity per conversation keeps them fully independent", async () => {
@@ -316,6 +332,44 @@ describe("routeSessionBranch", () => {
     busy.add(base)
     expect(route([...head, assistant("r1"), user("other"), assistant("not in that session"), user("again")]))
       .toEqual({ key: sessionBranchKey(base, 1) })
+  })
+
+  it("queues behind the busy branch whose last route the request extends furthest", async () => {
+    expect(route(turn)).toEqual({ key: base })
+    // Slot 1 holds that turn, so the next one continues it rather than slot 0.
+    await storeSharedSession(sessionBranchKey(base, 1), "sdk-turn", turn.length, computeLineageHash(turn),
+      computeMessageHashes(turn), [null, "uuid-r0", null, "uuid-r1", null, "uuid-r2"])
+    const next = [...turn, assistant("r2"), user("after")]
+    expect(route(next)).toEqual({ key: sessionBranchKey(base, 1) })
+    busy.add(base).add(sessionBranchKey(base, 1))
+    expect(route([...next, assistant("r3"), user("more")])).toEqual({ key: sessionBranchKey(base, 1) })
+  })
+
+  it("forks a slot whose session the request undoes into a slot of its own, tool result and all", async () => {
+    // A forked parent returns with its tool result after the child took the
+    // key's slot: an undo of the child's head, which only a fork may serve.
+    const child = [...head, assistant("r1"), user("child")]
+    await storeSharedSession(base, "sdk-child", child.length, computeLineageHash(child), computeMessageHashes(child),
+      [null, "uuid-r0", null, "uuid-r1", null, "uuid-r2"])
+    expect(route([...head, assistant("r1"), user([{ type: "tool_result", tool_use_id: "t1", content: "done" }])]))
+      .toEqual({ key: sessionBranchKey(base, 1), source: base })
+  })
+
+  it("queues on the key itself when every slot is busy", () => {
+    for (let index = 0; index < SESSION_BRANCH_SLOTS; index++) busy.add(sessionBranchKey(base, index))
+    expect(route([...head, assistant("r1"), user("sibling")])).toEqual({ key: base })
+  })
+
+  it("takes over the least recently used idle slot when none is empty", async () => {
+    const other = (index: number) => [user(`other ${index}`), assistant("x"), user("y")]
+    for (let index = 1; index < SESSION_BRANCH_SLOTS; index++) {
+      await Bun.sleep(5)
+      const messages = other(index)
+      await storeSharedSession(sessionBranchKey(base, index), `sdk-other-${index}`, messages.length,
+        computeLineageHash(messages), computeMessageHashes(messages), [])
+    }
+    busy.add(base)
+    expect(route([...head, assistant("r1"), user("sibling")])).toEqual({ key: sessionBranchKey(base, 1), source: base })
   })
 
   it("forks the slot sharing the most history when none continues, and never evicts it", async () => {

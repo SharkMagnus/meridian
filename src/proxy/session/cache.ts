@@ -581,20 +581,22 @@ export interface SessionBranchRoute {
  * other's turn. A slot per branch keeps both:
  *
  * - a request whose own previous turn on a slot is still finishing (it
- *   extends the history last routed there) queues behind it;
+ *   extends the history last routed there, the longest such) queues behind it;
  * - otherwise the slot whose session the request continues, holding the most
  *   of it, unless a turn is in flight there: that turn belongs to another
  *   branch, so the request takes a free slot and resumes that slot's session
  *   from a copy of its mapping, which no turn of the other branch rewrites
  *   (unless the history holds a reply after that session's own);
- * - otherwise a free slot, resuming the slot that shares the most history at
- *   its last shared reply (branchForkLineage) or replaying fresh, so another
- *   branch's mapping is never evicted.
+ * - otherwise a free slot, resuming the slot that holds the most of the
+ *   history at a reply both share (an undo, or branchForkLineage) or
+ *   replaying fresh, so another branch's mapping is never evicted.
  *
  * A free slot is an empty one, else the least recently used idle one. With
  * every slot busy the base key is used, and the request waits as before.
  * Mappings are read under every key `mappingKeys` names for a slot (one per
- * account), freshest first; a store read error keeps the base key.
+ * account the turn may run on), freshest first; a store read error keeps the
+ * base key. A conversation that never forked is the next turn of an idle
+ * slot 0, which is settled from that slot alone.
  */
 export function routeSessionBranch(
   baseKey: string,
@@ -602,43 +604,61 @@ export function routeSessionBranch(
   mappingKeys: (slotKey: string) => readonly string[],
   isBusy: (slotKey: string) => boolean,
 ): SessionBranchRoute {
-  const slots = []
-  for (let index = 0; index < SESSION_BRANCH_SLOTS; index++) {
+  const readSlot = (index: number) => {
     const key = sessionBranchKey(baseKey, index)
     let stored: StoredSession | undefined
     for (const mappingKey of mappingKeys(key)) {
       const found = lookupSharedSessionForCache(mappingKey)
-      if (found.status === "error") return { key: baseKey }
+      if (found.status === "error") return undefined
       if (found.status === "found" && found.session.lastUsedAt >= (stored?.lastUsedAt ?? 0)) stored = found.session
     }
     const state = stored ? stateFromSharedSession(stored) : undefined
     const lineage = state ? verifyLineage(state, messages, {
       compactionSurvival: process.env.MERIDIAN_COMPACTION_SURVIVAL === "1",
     }) : undefined
-    slots.push({ key, lastUsedAt: stored?.lastUsedAt, state, lineage, busy: isBusy(key) })
+    return { key, lastUsedAt: stored?.lastUsedAt, state, lineage, busy: isBusy(key) }
   }
+  type Slot = NonNullable<ReturnType<typeof readSlot>>
   const route = (key: string, source?: string): SessionBranchRoute => {
     lastBranchRoutes.set(key, { count: messages.length, lineageHash: computeLineageHash(messages) })
     return source ? { key, source } : { key }
   }
-  const queued = slots.find(slot => {
-    const last = slot.busy ? lastBranchRoutes.get(slot.key) : undefined
-    return last !== undefined && messages.length > last.count
-      && computeLineageHash(messages.slice(0, last.count)) === last.lineageHash
-  })
-  if (queued) return route(queued.key)
-  const held = (lineage: LineageResult | undefined) => lineage ? messagesHeld(lineage, messages) : 0
-  const resumable = slots
-    .filter(slot => slot.lineage?.type === "continuation" || slot.lineage?.type === "compaction")
-    .sort((a, b) => held(b.lineage) - held(a.lineage) || (b.lastUsedAt ?? 0) - (a.lastUsedAt ?? 0))[0]
-  if (resumable && !resumable.busy) return route(resumable.key)
+  const resumes = (slot: Slot) => slot.lineage?.type === "continuation" || slot.lineage?.type === "compaction"
   // A resume delta drops assistant messages, which the session is taken to
   // hold. A busy slot's head may lag this history by the reply its own turn is
   // still publishing, which the copied session never wrote: replay instead.
-  const lagging = resumable?.lineage && "resumeFrom" in resumable.lineage
-    && messages.slice(resumable.lineage.resumeFrom + 1).some(message => message.role === "assistant")
-  const source = (lagging ? undefined : resumable) ?? slots
-    .map(slot => ({ slot, fork: slot.state ? branchForkLineage(slot.state, messages) : undefined }))
+  // Past an idle slot's own reply, only a sibling's history can hold one.
+  const lags = (slot: Slot) => slot.lineage !== undefined && "resumeFrom" in slot.lineage
+    && messages.slice(slot.lineage.resumeFrom + 1).some(message => message.role === "assistant")
+
+  const first = readSlot(0)
+  if (!first) return { key: baseKey }
+  if (!first.busy && resumes(first) && !lags(first)) return route(first.key)
+  const slots: Slot[] = [first]
+  for (let index = 1; index < SESSION_BRANCH_SLOTS; index++) {
+    const slot = readSlot(index)
+    if (!slot) return { key: baseKey }
+    slots.push(slot)
+  }
+
+  const queued = slots
+    .map(slot => ({ slot, last: slot.busy ? lastBranchRoutes.get(slot.key) : undefined }))
+    .filter(({ last }) => last !== undefined && messages.length > last.count
+      && computeLineageHash(messages.slice(0, last.count)) === last.lineageHash)
+    .sort((a, b) => b.last!.count - a.last!.count)[0]
+  if (queued) return route(queued.slot.key)
+  const held = (lineage: LineageResult | undefined) => lineage ? messagesHeld(lineage, messages) : 0
+  const resumable = slots
+    .filter(resumes)
+    .sort((a, b) => held(b.lineage) - held(a.lineage) || (b.lastUsedAt ?? 0) - (a.lastUsedAt ?? 0))[0]
+  if (resumable && !resumable.busy) return route(resumable.key)
+  const source = (resumable && !lags(resumable) ? resumable : undefined) ?? slots
+    .map(slot => ({
+      slot,
+      fork: slot.lineage?.type === "undo" && slot.lineage.rollbackUuid
+        ? slot.lineage
+        : slot.state ? branchForkLineage(slot.state, messages) : undefined,
+    }))
     .filter(candidate => candidate.fork !== undefined)
     .sort((a, b) => held(b.fork) - held(a.fork))[0]?.slot
   const idle = slots.filter(slot => !slot.busy && slot !== source)

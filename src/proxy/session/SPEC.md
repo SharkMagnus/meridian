@@ -313,18 +313,30 @@ route picks the slot (`routeSessionBranch`, `cache.ts`) before any await, so a
 request arriving meanwhile sees it taken:
 
 - a request extending the history last routed to a busy slot is that branch's
-  next turn: it queues behind its own previous turn, as before;
+  next turn: it queues behind its own previous turn, as before (of several,
+  the slot whose last route it extends furthest);
 - otherwise the slot whose session it continues, holding the most of it;
 - if a turn is in flight there, that turn is another branch's: the request
   takes an idle slot and resumes the continued session from a copy of its
   mapping, unless its history holds a reply after that session's own (a resume
   delta drops assistant messages, so it replays instead);
-- otherwise an idle slot, forked from the slot sharing the most history at the
-  request's last assistant message, or replayed fresh. Another branch's mapping
-  is never evicted.
+- otherwise an idle slot, forked from the slot holding the most of the history
+  at a reply both share: an undo of that slot's session (a tool result
+  included), or the request's last assistant message (branch point below); or
+  replayed fresh. Another branch's mapping is never evicted.
 
 An idle slot is an empty one, else the least recently used. With every slot
 busy the base key is used and the request waits, as before.
+
+A conversation that never forked sends the next turn of an idle slot 0: that
+slot alone settles it (one mapping read, the lineage check and the hash the
+route records, ~1.5 ms on an 800 KB history), and the other slots are not read.
+Each slot's mapping is read under the account its turn runs on: the pinned
+profile, the slot's sticky assignment, or the active one; under pool routing
+the account is picked at dispatch, so every account's copy is read.
+
+A scoped subagent turn (`x-opencode-agent-mode: subagent` with an agent name)
+is keyed `<key>#<agent>` inside and keeps the single key.
 
 A request that resumes another slot's session first copies that mapping into
 its own slot (`copySessionMapping`) and then runs as any turn there: lineage,
@@ -353,9 +365,9 @@ conversation, and distinct ids already get distinct mappings and leases.
   key sees no turn in flight and may route a sibling to the busy slot, which
   then waits and replays as before. A fifth concurrent branch reuses the least
   recently used idle slot, so the branch that held it replays next time.
-- **A new branch slot picks its account afresh** under priority routing (each
-  slot is its own route key). When that is not the source slot's account the
-  copy finds nothing there and the turn replays fresh.
+- **A new branch slot picks its account afresh** under pool and sticky routing
+  (each slot is its own route and assignment key). When that is not the source
+  slot's account the copy finds nothing there and the turn replays fresh.
 
 - **Container host identity.** Inside containers the derived `hostId` changes on
   restart, and containers built from one image share a baked `machine-id`, so
