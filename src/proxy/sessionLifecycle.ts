@@ -538,7 +538,8 @@ async function updatePinnedTranscript<T extends boolean | string>(
   const originalGeneration = locator.lifecycleGeneration
   return withSidecarLock(options, async (paths) => {
     const sidecar = await readSidecar(paths.sidecar)
-    const beforeMutation = structuredClone(sidecar)
+    // Restored only on a failed publication; serializing is cheaper than a clone.
+    const beforeMutation = serializeLegacySidecar(sidecar)
     let resource = sidecar.resources[key]
     let changed = false
     const now = nowMs(options)
@@ -585,13 +586,13 @@ async function updatePinnedTranscript<T extends boolean | string>(
     try {
       const result = await publish()
       if (result === false) {
-        if (changed) await writeSidecar(paths.sidecar, beforeMutation)
+        if (changed) await writeSidecar(paths.sidecar, JSON.parse(beforeMutation) as SessionGcSidecar)
         if (originalGeneration === undefined) delete locator.lifecycleGeneration
         else locator.lifecycleGeneration = originalGeneration
       }
       return result
     } catch (error) {
-      if (changed) await writeSidecar(paths.sidecar, beforeMutation)
+      if (changed) await writeSidecar(paths.sidecar, JSON.parse(beforeMutation) as SessionGcSidecar)
       if (originalGeneration === undefined) delete locator.lifecycleGeneration
       else locator.lifecycleGeneration = originalGeneration
       throw error
@@ -1737,10 +1738,39 @@ async function recoverStaleLock(lockPath: string, staleMs: number): Promise<void
   }
 }
 
+interface SidecarIdentity {
+  dev: number
+  ino: number
+  mtimeMs: number
+  ctimeMs: number
+  size: number
+}
+
+// Validation hashes every resource key; repeating it on each lifecycle step
+// was the largest CPU cost of a turn's bookkeeping, all under the lifecycle
+// lock. Bytes already validated or written here are only re-parsed, since
+// callers edit their copy. Identity keying is exact for the same reason as the
+// store's document cache: every writer publishes through rename.
+let sidecarCache: (SidecarIdentity & { path: string; json: string }) | undefined
+
+function sameSidecarFile(path: string, info: SidecarIdentity): boolean {
+  return sidecarCache?.path === path
+    && sidecarCache.dev === info.dev
+    && sidecarCache.ino === info.ino
+    && sidecarCache.mtimeMs === info.mtimeMs
+    && sidecarCache.ctimeMs === info.ctimeMs
+    && sidecarCache.size === info.size
+}
+
+function cacheSidecar(path: string, info: SidecarIdentity, json: string): void {
+  const { dev, ino, mtimeMs, ctimeMs, size } = info
+  sidecarCache = { path, dev, ino, mtimeMs, ctimeMs, size, json }
+}
+
 async function readSidecar(path: string): Promise<SessionGcSidecar> {
-  let raw: string
+  let handle: Awaited<ReturnType<typeof open>>
   try {
-    raw = await readFile(path, "utf8")
+    handle = await open(path, "r")
   } catch (error) {
     if (hasCode(error, "ENOENT")) return {
       version: SIDECAR_VERSION,
@@ -1749,8 +1779,18 @@ async function readSidecar(path: string): Promise<SessionGcSidecar> {
     }
     throw error
   }
-
-  return parseLegacySidecar(raw, path)
+  try {
+    // Identity and bytes come from one descriptor, so a rename between them
+    // cannot pair one file's identity with another file's contents.
+    const info = await handle.stat()
+    if (sameSidecarFile(path, info)) return JSON.parse(sidecarCache!.json) as SessionGcSidecar
+    const sidecar = parseLegacySidecar(await handle.readFile("utf8"), path)
+    // The validated, upgraded form, so a cache hit never skips an upgrade.
+    cacheSidecar(path, info, serializeLegacySidecar(sidecar))
+    return sidecar
+  } finally {
+    await handle.close()
+  }
 }
 
 async function writeSidecar(path: string, sidecar: SessionGcSidecar): Promise<void> {
@@ -1760,12 +1800,16 @@ async function writeSidecar(path: string, sidecar: SessionGcSidecar): Promise<vo
     handle = await open(temp, "wx", 0o600)
     // Compact on purpose: machine-read only, and indentation costs ~25% of the
     // bytes and of the serialisation CPU spent under the lock.
-    await handle.writeFile(serializeLegacySidecar(sidecar), "utf8")
+    const json = serializeLegacySidecar(sidecar)
+    await handle.writeFile(json, "utf8")
     await handle.sync()
     await handle.close()
     handle = undefined
     await rename(temp, path)
     await chmod(path, 0o600)
+    // After chmod, which moves ctime. An unreadable identity only costs the
+    // next reader a full parse.
+    await stat(path).then((info) => cacheSidecar(path, info, json), () => { sidecarCache = undefined })
     // Persist the rename itself, not only the temporary file contents. This is
     // the durability boundary before the SDK may create a managed fork.
     await syncDirectoryDurably(dirname(path))
