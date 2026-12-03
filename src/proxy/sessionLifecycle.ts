@@ -1848,6 +1848,23 @@ function assertResourceCapacity(
 /** Pinned resource keys, each with the lifecycle generations its pins name. */
 type PinIndex = ReadonlyMap<string, ReadonlySet<string | undefined>>
 
+// Every GC sweep indexes all durable pins several times, and a sweep follows
+// each turn; hashing each pinned locator again was most of the index cost. The
+// key is a pure function of the two hashed strings, and pins are already
+// validated by canonicalizeLocator.
+const pinResourceKeys = new Map<string, string>()
+
+function pinResourceKey(locator: TranscriptLocator): string {
+  const id = `${locator.configDir}\0${locator.sessionId}`
+  let key = pinResourceKeys.get(id)
+  if (key === undefined) {
+    if (pinResourceKeys.size >= 4 * getMaxStoredSessionsLimit()) pinResourceKeys.clear()
+    key = getTranscriptResourceKey(locator)
+    pinResourceKeys.set(id, key)
+  }
+  return key
+}
+
 /**
  * Canonicalise and hash every pin once. Matching resources against the raw pin
  * list rehashed each pin for each resource: with ~1,400 resources and ~800 pins
@@ -1859,7 +1876,7 @@ function indexPins(pins: readonly TranscriptLocator[]): PinIndex {
   const index = new Map<string, Set<string | undefined>>()
   for (const pin of pins) {
     const canonical = canonicalizeLocator(pin, realpaths)
-    const key = getTranscriptResourceKey(canonical)
+    const key = pinResourceKey(canonical)
     let generations = index.get(key)
     if (!generations) index.set(key, generations = new Set())
     generations.add(canonical.lifecycleGeneration)
