@@ -4,15 +4,16 @@
  * Turns of a 450-message OpenAI-format conversation (~1.5 MB with tool calls)
  * run through the HTTP layer with a mocked SDK, first on an empty store, then
  * on a store and transcript sidecar seeded to the size a busy proxy reaches
- * (5,000 mappings, each pinning a live transcript). The metric is the one
- * telemetry records: wall time minus queue waits minus the SDK call.
+ * (5,000 mappings, each pinning a live transcript).
  *
- * Bookkeeping that grew with the store once dominated it: each lifecycle step
- * re-validated the whole sidecar and each GC pin collection re-walked and
- * re-hashed every mapping, so a full store cost about seven times an empty
- * one per turn. The budget is that ratio, which a slow runner does not move.
+ * Bookkeeping that grew with the store once dominated a turn: each lifecycle
+ * step re-validated the whole sidecar and each GC pin collection re-walked and
+ * re-hashed every mapping. The budget is the process CPU a full-store turn
+ * spends relative to an empty-store turn. CPU, not wall time: every turn still
+ * rewrites the whole store with fsync, and fsync speed varies far more between
+ * runners than CPU speed does.
  */
-import { describe, it, expect, afterAll } from "bun:test"
+import { describe, it, expect, afterAll, beforeAll } from "bun:test"
 import { createHash } from "node:crypto"
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
@@ -24,8 +25,8 @@ import { assistantMessage, blockStop, messageDelta, messageStart, messageStop, r
 const REPLY = "Done."
 const SEEDED_MAPPINGS = 5_000
 const ROUNDS = 5
-// Measured: ~2.8x after the fix, ~6.5-7.5x before it.
-const MAX_FULL_TO_EMPTY_RATIO = 4.5
+// Measured: ~3.0x after the fix, ~5.9x before it.
+const MAX_FULL_TO_EMPTY_CPU_RATIO = 4.5
 
 installSdkMock(() => ({
   query: (params: any) => {
@@ -142,9 +143,11 @@ async function turn(app: App, messages: unknown[], key: string) {
 
 const median = (values: number[]): number => [...values].sort((a, b) => a - b)[Math.floor(values.length / 2)]!
 
-/** Median overhead of a fresh 448-message turn and of its resume. */
+/** Median telemetry overhead of a fresh 448-message turn and of its resume,
+ *  and the mean process CPU per turn across both. */
 async function measure(app: App, opening: unknown[], resumed: unknown[], label: string) {
   const overhead = { new: [] as number[], continuation: [] as number[] }
+  const cpuBefore = process.cpuUsage()
   for (let round = 0; round < ROUNDS; round++) {
     const first = await turn(app, opening, `${label}-${round}`)
     const second = await turn(app, resumed, `${label}-${round}`)
@@ -153,10 +156,32 @@ async function measure(app: App, opening: unknown[], resumed: unknown[], label: 
     overhead.new.push(first.proxyOverheadMs)
     overhead.continuation.push(second.proxyOverheadMs)
   }
-  return { new: median(overhead.new), continuation: median(overhead.continuation) }
+  const cpu = process.cpuUsage(cpuBefore)
+  return {
+    new: median(overhead.new),
+    continuation: median(overhead.continuation),
+    cpuMs: (cpu.user + cpu.system) / 1000 / (2 * ROUNDS),
+  }
+}
+
+function countSeeded(): { mappings: number; liveResources: number } {
+  const document = parseStoreDocument(readFileSync(join(SESSION_DIR, "sessions.json"), "utf8"))
+  const sidecar = JSON.parse(readFileSync(join(SESSION_DIR, "session-gc.json"), "utf8"))
+  return {
+    mappings: Object.keys(document.sessions).filter((key) => key.startsWith("seed-")).length,
+    liveResources: Object.values(sidecar.resources as Record<string, { state: string }>).filter((resource) => resource.state === "live").length,
+  }
 }
 
 describe("request overhead budget", () => {
+  // The suite re-validates every sidecar write; production does not, and that
+  // is the path measured here.
+  const verifyWrites = process.env.MERIDIAN_TEST_VERIFY_SIDECAR_WRITES
+  beforeAll(() => { delete process.env.MERIDIAN_TEST_VERIFY_SIDECAR_WRITES })
+  afterAll(() => {
+    if (verifyWrites !== undefined) process.env.MERIDIAN_TEST_VERIFY_SIDECAR_WRITES = verifyWrites
+  })
+
   it("keeps 450-message turns on a 5,000-mapping store within a fixed multiple of an empty store", async () => {
     const proxy = createProxyServer({ port: 0, host: "127.0.0.1" })
     proxies.push(proxy)
@@ -166,11 +191,19 @@ describe("request overhead budget", () => {
 
     await turn(proxy.app, opening, "warmup")
     const empty = await measure(proxy.app, opening, resumed, "empty")
+    // Seeding writes both files directly: let the last turn's sweep finish so it
+    // cannot write its older copy over them.
+    await proxy.sweepSessionGc?.()
     seedStore(SEEDED_MAPPINGS)
     const full = await measure(proxy.app, opening, resumed, "full")
+    // A full-store figure only counts if the store stayed full.
+    const seeded = countSeeded()
+    expect(seeded.mappings).toBe(SEEDED_MAPPINGS)
+    expect(seeded.liveResources).toBeGreaterThanOrEqual(SEEDED_MAPPINGS)
 
-    const summary = `overhead ms empty/full: new ${empty.new}/${full.new}, resumed ${empty.continuation}/${full.continuation}`
-    expect(full.new / empty.new, summary).toBeLessThan(MAX_FULL_TO_EMPTY_RATIO)
-    expect(full.continuation / empty.continuation, summary).toBeLessThan(MAX_FULL_TO_EMPTY_RATIO)
+    const summary = `empty/full: cpu ms per turn ${empty.cpuMs.toFixed(0)}/${full.cpuMs.toFixed(0)}, `
+      + `overhead ms new ${empty.new}/${full.new}, resumed ${empty.continuation}/${full.continuation}`
+    console.log(`[request-overhead-budget] ${summary}`)
+    expect(full.cpuMs / empty.cpuMs, summary).toBeLessThan(MAX_FULL_TO_EMPTY_CPU_RATIO)
   }, 60_000)
 })
