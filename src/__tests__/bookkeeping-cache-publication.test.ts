@@ -3,7 +3,7 @@ import { mkdtempSync, realpathSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { clearSessionCache, evictSession, finalizePrioritySessionPublication, getSessionByClaudeId,
-  lookupSession, rollbackPrioritySessionPublication, storeSession, type PrioritySessionPublication }
+  lookupSession, rollbackPrioritySessionPublication, routeSessionBranch, storeSession, type PrioritySessionPublication }
   from "../proxy/session/cache"
 import { claimPriorityAttempt, evictSharedSession, getSessionStoreDir, lookupPriorityAssignmentResult, lookupSharedSessionResult,
   setSessionStoreBackendForTest, setSessionStoreDir } from "../proxy/sessionStore"
@@ -21,6 +21,7 @@ const directoryHint = "/workspace"
 let directory: string, previousDirectory: string, handle: BookkeepingHandle
 let injection: ReturnType<typeof lifecycleCommitInjection>
 let transactionStatements: string[]
+let readsBusy = false
 beforeEach(async () => {
   previousDirectory = getSessionStoreDir()
   directory = realpathSync(mkdtempSync(join(tmpdir(), "cache-publication-")))
@@ -28,6 +29,7 @@ beforeEach(async () => {
   transactionStatements = []
   handle = initializeSessionBookkeeping(directory, { executeTransaction(db, sql) {
     transactionStatements.push(sql)
+    if (readsBusy && sql === "BEGIN") throw Object.assign(new Error("injected busy"), { code: "SQLITE_BUSY" })
     injection.executeTransaction(db, sql)
   } })
   setSessionStoreDir(directory)
@@ -35,6 +37,7 @@ beforeEach(async () => {
   await clearSessionCache()
 })
 afterEach(async () => {
+  readsBusy = false
   await clearSessionCache()
   setSessionStoreBackendForTest(null)
   setSessionStoreDir(previousDirectory)
@@ -265,4 +268,15 @@ describe("cache effects follow durable SQLite COMMIT", () => {
       })
     }
   }
+})
+
+describe("a read busy past its retry budget", () => {
+  it("degrades the lookup to the cached session instead of failing the request", async () => {
+    await storeSession("key", messages, "old", directoryHint)
+    readsBusy = true
+    const lookup = lookupSession("key", incoming, directoryHint)
+    expect(lookup.type === "continuation" && lookup.session.claudeSessionId).toBe("old")
+    expect(routeSessionBranch("key", incoming, (slot) => [slot], () => false)).toBeDefined()
+    expect(transactionStatements.filter((sql) => sql === "BEGIN").length).toBeGreaterThan(2)
+  })
 })

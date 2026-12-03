@@ -25,7 +25,7 @@ import {
   type StoredSessionGeneration,
 } from "../sessionStore"
 import { activeStoreBackend } from "./bookkeeping/storeBackend"
-import { connectionFor } from "./bookkeeping/connection"
+import { busy, connectionFor } from "./bookkeeping/connection"
 import { withStoreRead, withStoreWrite } from "./bookkeeping/storeScope"
 import { withBookkeepingWriteAsync } from "./bookkeeping/transaction"
 import { getConversationFingerprint } from "./fingerprint"
@@ -156,9 +156,18 @@ function afterSessionCacheCommit(effect: () => void, epoch = cacheEpoch): void {
 function lookupSharedSessionForCache(key: string): ReturnType<typeof lookupSharedSessionResult> {
   // Address the engine before the store's degraded-read catch. Its own read joins this
   // scope, so a foreign publication cannot turn into LRU authority.
-  return activeStoreBackend()
-    ? withStoreRead(getSessionStoreDir(), () => lookupSharedSessionResult(key))
-    : lookupSharedSessionResult(key)
+  if (!activeStoreBackend()) return lookupSharedSessionResult(key)
+  const directory = getSessionStoreDir()
+  try {
+    return withStoreRead(directory, () => lookupSharedSessionResult(key))
+  } catch (error) {
+    // The read's own retry is spent; degrade like any failed lookup rather than fail the
+    // request. Inside a caller's read the busy is still that read's to retry.
+    if (!busy(error) || connectionFor(directory).scope) throw error
+    const normalized = error instanceof Error ? error : new Error(String(error))
+    console.error("[sessionStore] read failed:", normalized.message)
+    return { status: "error", error: normalized }
+  }
 }
 
 /** Reset memory immediately; await ordered, best-effort durable cleanup before relying on its result.
