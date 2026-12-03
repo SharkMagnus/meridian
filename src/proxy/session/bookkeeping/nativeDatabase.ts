@@ -76,16 +76,27 @@ function copyRow(row: unknown): Record<string, unknown> {
   return { ...row }
 }
 
+// Bookkeeping issues a fixed set of statement texts, many of them once per row:
+// a GC reconcile over thousands of resources spent most of its time compiling
+// the same SQL again. Both runtimes reset a statement when get/all/run returns,
+// so a reused handle holds no read snapshot. The cache is bounded, and closing
+// the connection finalizes every handle it holds, which Bun's close(true)
+// needs.
+const STATEMENT_CACHE_LIMIT = 256
+
+function finalizeStatement(statement: Statement): void {
+  if ("finalize" in statement) statement.finalize()
+}
+
 class NativeStatement {
-  constructor(private readonly driver: DatabaseSync | BunDatabase, private readonly sql: string) {}
+  constructor(private readonly database: NativeDatabase, private readonly sql: string) {}
 
   private use<T>(operation: (statement: Statement) => T): T {
-    const statement = this.driver.prepare(this.sql)
-    try { return operation(statement) } finally {
-      // Bun's close(true) can only establish closure once every original
-      // statement is finalized. Retaining prepared handles until GC would also
-      // make a long-running proxy accumulate an unbounded statement registry.
-      if ("finalize" in statement) statement.finalize()
+    const statement = this.database.statement(this.sql)
+    try { return operation(statement) } catch (error) {
+      // A failed step leaves nothing worth reusing.
+      this.database.discardStatement(this.sql, statement)
+      throw error
     }
   }
 
@@ -102,7 +113,7 @@ class NativeStatement {
     const result = this.use(statement => statement.run(...parameters))
     // Runtime wrappers differ on whether `changes` includes trigger writes.
     // CAS requires SQLite's primary-statement count on this same connection.
-    const row = new NativeStatement(this.driver, "SELECT changes() AS changes").get()
+    const row = new NativeStatement(this.database, "SELECT changes() AS changes").get()
     if (!row || typeof row.changes !== "number" || !Number.isSafeInteger(row.changes)) {
       throw new Error("invalid native SQLite mutation count")
     }
@@ -113,6 +124,7 @@ class NativeStatement {
 /** The existing private synchronous bookkeeping surface over the runtime's SQLite. */
 export class NativeDatabase {
   private readonly driver: DatabaseSync | BunDatabase
+  private readonly statements = new Map<string, Statement>()
   private closed = false
 
   constructor(filename: string, options?: OpenOptions) {
@@ -126,7 +138,28 @@ export class NativeDatabase {
   }
 
   prepare(sql: string): NativeStatement {
-    return new NativeStatement(this.driver, sql)
+    return new NativeStatement(this, sql)
+  }
+
+  /** The cached handle for `sql`, most recently used last. */
+  statement(sql: string): Statement {
+    let statement = this.statements.get(sql)
+    if (statement) this.statements.delete(sql)
+    else {
+      statement = this.driver.prepare(sql)
+      if (this.statements.size >= STATEMENT_CACHE_LIMIT) {
+        const [oldest, handle] = this.statements.entries().next().value!
+        this.statements.delete(oldest)
+        finalizeStatement(handle)
+      }
+    }
+    this.statements.set(sql, statement)
+    return statement
+  }
+
+  discardStatement(sql: string, statement: Statement): void {
+    if (this.statements.get(sql) === statement) this.statements.delete(sql)
+    finalizeStatement(statement)
   }
 
   exec(sql: string): void {
@@ -139,6 +172,8 @@ export class NativeDatabase {
 
   close(): void {
     if (this.closed) return
+    for (const statement of this.statements.values()) finalizeStatement(statement)
+    this.statements.clear()
     closeDriver(this.driver)
     this.closed = true
   }

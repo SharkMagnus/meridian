@@ -43,6 +43,28 @@ it("returns primary mutation counts for CAS despite triggers and reuses statemen
   db.close()
 })
 
+it("reuses one prepared handle per statement text, bounded, and finalizes every handle on close", () => {
+  const dir = mkdtempSync(join(tmpdir(), "bookkeeping-native-engine-"))
+  directories.push(dir)
+  const db = new NativeDatabase(join(dir, "cache.sqlite"))
+  db.pragma("journal_mode=WAL")
+  db.exec("CREATE TABLE items(value INTEGER PRIMARY KEY) STRICT")
+  const count = "SELECT count(*) AS n FROM items"
+  const first = db.statement(count)
+  expect(db.statement(count)).toBe(first)
+  const insert = db.prepare("INSERT INTO items VALUES(?)")
+  expect(insert.run(1).changes).toBe(1)
+  const inserting = db.statement("INSERT INTO items VALUES(?)")
+  // A failed step is not kept for reuse.
+  expect(() => insert.run(1)).toThrow()
+  expect(db.statement("INSERT INTO items VALUES(?)")).not.toBe(inserting)
+  for (let i = 0; i < 256; i++) expect(db.prepare(`SELECT ${i} AS n`).get()).toEqual({ n: i })
+  expect(db.statement(count)).not.toBe(first)
+  expect(db.prepare(count).get()).toEqual({ n: 1 })
+  // Bun's close(true) refuses while any prepared handle is still open.
+  db.close()
+})
+
 it("keeps immutable inspection read-only without creating WAL/SHM or waiting for statement GC", () => {
   const dir = mkdtempSync(join(tmpdir(), "bookkeeping-native-engine-"))
   directories.push(dir)
