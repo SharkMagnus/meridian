@@ -50,9 +50,16 @@ export function canonicalizeLocator(
 ): CanonicalTranscriptLocator {
   validateLocator(locator)
   const path = (value: string): string => {
+    // Batches repeat a handful of directories across thousands of locators;
+    // the raw value also keys the cache, skipping resolve() on repeats.
+    const repeated = realpaths?.get(value)
+    if (repeated !== undefined) return repeated
     const lexical = resolve(value)
     const cached = realpaths?.get(lexical)
-    if (cached !== undefined) return cached
+    if (cached !== undefined) {
+      realpaths?.set(value, cached)
+      return cached
+    }
     let result: string
     try {
       result = realpathSync.native(lexical)
@@ -62,6 +69,7 @@ export function canonicalizeLocator(
       result = lexical
     }
     realpaths?.set(lexical, result)
+    realpaths?.set(value, result)
     return result
   }
   return Object.freeze({

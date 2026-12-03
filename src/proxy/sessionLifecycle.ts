@@ -538,7 +538,8 @@ async function updatePinnedTranscript<T extends boolean | string>(
   const originalGeneration = locator.lifecycleGeneration
   return withSidecarLock(options, async (paths) => {
     const sidecar = await readSidecar(paths.sidecar)
-    const beforeMutation = structuredClone(sidecar)
+    // Restored only on a failed publication; serializing is cheaper than a clone.
+    const beforeMutation = serializeLegacySidecar(sidecar)
     let resource = sidecar.resources[key]
     let changed = false
     const now = nowMs(options)
@@ -585,13 +586,13 @@ async function updatePinnedTranscript<T extends boolean | string>(
     try {
       const result = await publish()
       if (result === false) {
-        if (changed) await writeSidecar(paths.sidecar, beforeMutation)
+        if (changed) await writeSidecar(paths.sidecar, JSON.parse(beforeMutation) as SessionGcSidecar)
         if (originalGeneration === undefined) delete locator.lifecycleGeneration
         else locator.lifecycleGeneration = originalGeneration
       }
       return result
     } catch (error) {
-      if (changed) await writeSidecar(paths.sidecar, beforeMutation)
+      if (changed) await writeSidecar(paths.sidecar, JSON.parse(beforeMutation) as SessionGcSidecar)
       if (originalGeneration === undefined) delete locator.lifecycleGeneration
       else locator.lifecycleGeneration = originalGeneration
       throw error
@@ -1737,6 +1738,13 @@ async function recoverStaleLock(lockPath: string, staleMs: number): Promise<void
   }
 }
 
+// Validation hashes every resource key; repeating it on each lifecycle step
+// was the largest CPU cost of a turn's bookkeeping, all under the lifecycle
+// lock. Bytes equal to ones this process already validated or wrote skip it
+// and are only re-parsed, since callers edit their copy. Comparing the bytes
+// themselves stays exact whoever else writes the file, and however.
+let sidecarCache: { path: string; raw: string; json: string } | undefined
+
 async function readSidecar(path: string): Promise<SessionGcSidecar> {
   let raw: string
   try {
@@ -1749,8 +1757,11 @@ async function readSidecar(path: string): Promise<SessionGcSidecar> {
     }
     throw error
   }
-
-  return parseLegacySidecar(raw, path)
+  if (sidecarCache?.path === path && sidecarCache.raw === raw) return JSON.parse(sidecarCache.json) as SessionGcSidecar
+  const sidecar = parseLegacySidecar(raw, path)
+  // The validated, upgraded form, so a hit never skips an upgrade.
+  sidecarCache = { path, raw, json: serializeLegacySidecar(sidecar) }
+  return sidecar
 }
 
 async function writeSidecar(path: string, sidecar: SessionGcSidecar): Promise<void> {
@@ -1760,11 +1771,16 @@ async function writeSidecar(path: string, sidecar: SessionGcSidecar): Promise<vo
     handle = await open(temp, "wx", 0o600)
     // Compact on purpose: machine-read only, and indentation costs ~25% of the
     // bytes and of the serialisation CPU spent under the lock.
-    await handle.writeFile(serializeLegacySidecar(sidecar), "utf8")
+    const json = serializeLegacySidecar(sidecar)
+    // Cached below without validation: the process trusts its own output, and
+    // the test suite checks that trust on every write.
+    if (process.env.MERIDIAN_TEST_VERIFY_SIDECAR_WRITES === "1") parseLegacySidecar(json, path)
+    await handle.writeFile(json, "utf8")
     await handle.sync()
     await handle.close()
     handle = undefined
     await rename(temp, path)
+    sidecarCache = { path, raw: json, json }
     await chmod(path, 0o600)
     // Persist the rename itself, not only the temporary file contents. This is
     // the durability boundary before the SDK may create a managed fork.
@@ -1804,6 +1820,23 @@ function assertResourceCapacity(
 /** Pinned resource keys, each with the lifecycle generations its pins name. */
 type PinIndex = ReadonlyMap<string, ReadonlySet<string | undefined>>
 
+// Every GC sweep indexes all durable pins several times, and a sweep follows
+// each turn; hashing each pinned locator again was most of the index cost. The
+// key is a pure function of the two hashed strings, and pins are already
+// validated by canonicalizeLocator.
+const pinResourceKeys = new Map<string, string>()
+
+function pinResourceKey(locator: TranscriptLocator): string {
+  const id = `${locator.configDir}\0${locator.sessionId}`
+  let key = pinResourceKeys.get(id)
+  if (key === undefined) {
+    if (pinResourceKeys.size >= 4 * getMaxStoredSessionsLimit()) pinResourceKeys.clear()
+    key = getTranscriptResourceKey(locator)
+    pinResourceKeys.set(id, key)
+  }
+  return key
+}
+
 /**
  * Canonicalise and hash every pin once. Matching resources against the raw pin
  * list rehashed each pin for each resource: with ~1,400 resources and ~800 pins
@@ -1815,7 +1848,7 @@ function indexPins(pins: readonly TranscriptLocator[]): PinIndex {
   const index = new Map<string, Set<string | undefined>>()
   for (const pin of pins) {
     const canonical = canonicalizeLocator(pin, realpaths)
-    const key = getTranscriptResourceKey(canonical)
+    const key = pinResourceKey(canonical)
     let generations = index.get(key)
     if (!generations) index.set(key, generations = new Set())
     generations.add(canonical.lifecycleGeneration)

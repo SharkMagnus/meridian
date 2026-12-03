@@ -806,10 +806,16 @@ function freezeStoreValue(value: unknown): void {
   Object.freeze(value)
 }
 
+// A deep freeze is permanent; re-checking it made every strict snapshot (each
+// GC pin collection) walk every array of every entry again.
+const deepFrozenSessions = new WeakSet<StoredSession>()
+
 function freezeSessionForRead(session: StoredSession): StoredSession {
+  if (deepFrozenSessions.has(session)) return session
   // Parsed arrays are privately owned until a lookup exposes the entry. Freeze
   // them at that boundary, avoiding a full-store walk for a single cold lookup.
   for (const child of Object.values(session)) freezeStoreValue(child)
+  deepFrozenSessions.add(session)
   return Object.freeze(session)
 }
 
