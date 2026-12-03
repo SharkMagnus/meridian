@@ -30,6 +30,7 @@ import { withStoreRead, withStoreWrite } from "./bookkeeping/storeScope"
 import { withBookkeepingWriteAsync } from "./bookkeeping/transaction"
 import { getConversationFingerprint } from "./fingerprint"
 import {
+  branchForkLineage,
   computeLineageHash,
   formatLineageMismatch,
   computeMessageBlockHashes,
@@ -129,6 +130,9 @@ let cacheEpoch = 0
  */
 let interruptedTurns = new LRUMap<string, InterruptedTurnRecord>(activeMaxSessions)
 
+/** The history of the request last routed to each branch slot (see routeSessionBranch). */
+let lastBranchRoutes = new LRUMap<string, { count: number; lineageHash: string }>(activeMaxSessions)
+
 function isSessionStoreTransactionActive(): boolean {
   return !!activeStoreBackend() && connectionFor(getSessionStoreDir()).scope !== undefined
 }
@@ -166,12 +170,14 @@ export async function clearSessionCache(): Promise<void> {
     sessionCache.clear()
     fingerprintCache.clear()
     interruptedTurns.clear()
+    lastBranchRoutes.clear()
   }
   if (configuredLimit !== activeMaxSessions) {
     activeMaxSessions = configuredLimit
     sessionCache = createSessionCache(activeMaxSessions)
     fingerprintCache = createFingerprintCache(activeMaxSessions)
     interruptedTurns = new LRUMap<string, InterruptedTurnRecord>(activeMaxSessions)
+    lastBranchRoutes = new LRUMap<string, { count: number; lineageHash: string }>(activeMaxSessions)
   } else {
     clearMemory()
   }
@@ -465,7 +471,10 @@ export function warnHeaderlessToolLoopOnce(adapterName: string): void {
 export function lookupSession(
   sessionId: string | undefined,
   messages: Array<{ role: string; content: any }>,
-  workingDirectory?: string
+  workingDirectory?: string,
+  /** The keyed mapping is another branch's session copied for this request
+   *  (copySessionMapping): a divergence may fork it at the last shared reply. */
+  options: { branchFork?: boolean } = {},
 ): LineageResult {
   if (sessionId) {
     // A durable absence is an authoritative eviction. Only an actual store
@@ -488,7 +497,16 @@ export function lookupSession(
       })
     }
     if (!state) return { type: "diverged", reason: "not-found" }
-    const result = classifyLineage(state, messages, sessionId)
+    const classified = classifyLineage(state, messages, sessionId)
+    const forked = options.branchFork && classified.type === "diverged"
+      ? branchForkLineage(state, messages)
+      : undefined
+    if (forked?.type === "undo") {
+      const msg = `Branch fork (key=${sessionId.slice(0, 8)}…): resuming the sibling branch's session at message ${forked.prefixOverlap - 1} instead of a fresh replay.`
+      console.error(`[PROXY] ${msg}`)
+      diagnosticLog.lineage(msg)
+    }
+    const result = forked ?? classified
     if (result.type === "continuation" || result.type === "compaction") {
       afterSessionCacheCommit(() => { sessionCache.set(sessionId, touchSession(state)) })
     }
@@ -535,6 +553,160 @@ export function lookupSession(
     return result
   }
   return { type: "diverged", reason: "not-found" }
+}
+
+/** Branch slots kept per derived session key. */
+export const SESSION_BRANCH_SLOTS = 4
+
+/** The durable key of one branch slot of a derived key; slot 0 is the key itself. */
+export function sessionBranchKey(baseKey: string, slot: number): string {
+  return slot === 0 ? baseKey : `${baseKey}~${slot}`
+}
+
+export interface SessionBranchRoute {
+  /** The slot whose mapping and turn lease the request uses. */
+  readonly key: string
+  /** Another slot whose session the request resumes (copySessionMapping first). */
+  readonly source?: string
+}
+
+/**
+ * Route a request on a session key Meridian derived itself (no client
+ * session header) to one of the key's branch slots.
+ *
+ * A client that forks a conversation sends parent and child with one shared
+ * history, so both derive one key. With one mapping per key each branch's
+ * turn replaced the mapping the other resumes, and every later turn of both
+ * replayed the whole history fresh; with one turn lease each waited out the
+ * other's turn. A slot per branch keeps both:
+ *
+ * - a request whose own previous turn on a slot is still finishing (it
+ *   extends the history last routed there, the longest such) queues behind it;
+ * - otherwise the slot whose session the request continues, holding the most
+ *   of it, unless a turn is in flight there: that turn belongs to another
+ *   branch, so the request takes a free slot and resumes that slot's session
+ *   from a copy of its mapping, which no turn of the other branch rewrites
+ *   (unless the history holds a reply after that session's own);
+ * - otherwise a free slot, resuming the slot that holds the most of the
+ *   history at a reply both share (an undo, or branchForkLineage) or
+ *   replaying fresh, so another branch's mapping is never evicted.
+ *
+ * A free slot is an empty one, else the least recently used idle one. With
+ * every slot busy the base key is used, and the request waits as before.
+ * Mappings are read under every key `mappingKeys` names for a slot (one per
+ * account the turn may run on), freshest first; a store read error keeps the
+ * base key. A conversation that never forked is the next turn of an idle
+ * slot 0, which is settled from that slot alone.
+ */
+export function routeSessionBranch(
+  baseKey: string,
+  messages: Array<{ role: string; content: any }>,
+  mappingKeys: (slotKey: string) => readonly string[],
+  isBusy: (slotKey: string) => boolean,
+): SessionBranchRoute {
+  const readSlot = (index: number) => {
+    const key = sessionBranchKey(baseKey, index)
+    let stored: StoredSession | undefined
+    for (const mappingKey of mappingKeys(key)) {
+      const found = lookupSharedSessionForCache(mappingKey)
+      if (found.status === "error") return undefined
+      if (found.status === "found" && found.session.lastUsedAt >= (stored?.lastUsedAt ?? 0)) stored = found.session
+    }
+    const state = stored ? stateFromSharedSession(stored) : undefined
+    const lineage = state ? verifyLineage(state, messages, {
+      compactionSurvival: process.env.MERIDIAN_COMPACTION_SURVIVAL === "1",
+    }) : undefined
+    return { key, lastUsedAt: stored?.lastUsedAt, state, lineage, busy: isBusy(key) }
+  }
+  type Slot = NonNullable<ReturnType<typeof readSlot>>
+  const route = (key: string, source?: string): SessionBranchRoute => {
+    lastBranchRoutes.set(key, { count: messages.length, lineageHash: computeLineageHash(messages) })
+    return source ? { key, source } : { key }
+  }
+  const resumes = (slot: Slot) => slot.lineage?.type === "continuation" || slot.lineage?.type === "compaction"
+  // A resume delta drops assistant messages, which the session is taken to
+  // hold. A busy slot's head may lag this history by the reply its own turn is
+  // still publishing, which the copied session never wrote: replay instead.
+  // Past an idle slot's own reply, only a sibling's history can hold one.
+  const lags = (slot: Slot) => slot.lineage !== undefined && "resumeFrom" in slot.lineage
+    && messages.slice(slot.lineage.resumeFrom + 1).some(message => message.role === "assistant")
+
+  const first = readSlot(0)
+  if (!first) return { key: baseKey }
+  if (!first.busy && resumes(first) && !lags(first)) return route(first.key)
+  const slots: Slot[] = [first]
+  for (let index = 1; index < SESSION_BRANCH_SLOTS; index++) {
+    const slot = readSlot(index)
+    if (!slot) return { key: baseKey }
+    slots.push(slot)
+  }
+
+  const queued = slots
+    .map(slot => ({ slot, last: slot.busy ? lastBranchRoutes.get(slot.key) : undefined }))
+    .filter(({ last }) => last !== undefined && messages.length > last.count
+      && computeLineageHash(messages.slice(0, last.count)) === last.lineageHash)
+    .sort((a, b) => b.last!.count - a.last!.count)[0]
+  if (queued) return route(queued.slot.key)
+  const held = (lineage: LineageResult | undefined) => lineage ? messagesHeld(lineage, messages) : 0
+  const resumable = slots
+    .filter(resumes)
+    .sort((a, b) => held(b.lineage) - held(a.lineage) || (b.lastUsedAt ?? 0) - (a.lastUsedAt ?? 0))[0]
+  if (resumable && !resumable.busy) return route(resumable.key)
+  const source = (resumable && !lags(resumable) ? resumable : undefined) ?? slots
+    .map(slot => ({
+      slot,
+      fork: slot.lineage?.type === "undo" && slot.lineage.rollbackUuid
+        ? slot.lineage
+        : slot.state ? branchForkLineage(slot.state, messages) : undefined,
+    }))
+    .filter(candidate => candidate.fork !== undefined)
+    .sort((a, b) => held(b.fork) - held(a.fork))[0]?.slot
+  const idle = slots.filter(slot => !slot.busy && slot !== source)
+  const target = idle.find(slot => slot.state === undefined)
+    ?? idle.sort((a, b) => (a.lastUsedAt ?? 0) - (b.lastUsedAt ?? 0))[0]
+  return target ? route(target.key, source?.key) : route(baseKey)
+}
+
+/**
+ * Copy a branch slot's mapping to the slot a request was routed to, so the
+ * request resumes the session it names and publishes its own turn there. The
+ * source slot stays the other branch's. False when the source is gone or the
+ * target changed meanwhile.
+ */
+export function copySessionMapping(
+  fromKey: string,
+  toKey: string,
+): StoredSessionGeneration | false | Promise<StoredSessionGeneration | false> {
+  const source = lookupSharedSessionResult(fromKey)
+  if (source.status === "error") throw source.error
+  if (source.status !== "found") return false
+  const target = lookupSharedSessionResult(toKey)
+  if (target.status === "error") throw target.error
+  const copied = source.session
+  const epoch = cacheEpoch
+  return mapStoreMutation(storeSharedSession(
+    toKey,
+    copied.claudeSessionId,
+    copied.messageCount,
+    copied.lineageHash ?? "",
+    copied.messageHashes ?? [],
+    copied.sdkMessageUuids ?? [],
+    copied.contextUsage,
+    copied.messageBlockHashes ?? [],
+    copied.passthroughToolCallAssistantUuid ?? null,
+    copied.passthroughToolCallIds ?? null,
+    copied.currentTranscript,
+    undefined,
+    target.generation,
+    copied.clientLineageHash ?? null,
+    copied.resumeContextHash ?? null,
+  ), generation => {
+    if (generation) afterSessionCacheCommit(() => {
+      sessionCache.delete(toKey)
+      interruptedTurns.delete(toKey)
+    }, epoch)
+    return generation
+  })
 }
 
 /** A copy of a conversation's session kept under another account's key. */

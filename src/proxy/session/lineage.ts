@@ -944,6 +944,40 @@ function classifyHistory(
   return { type: "diverged", reason: "unrelated-history", prefixOverlap }
 }
 
+/**
+ * Resume a sibling branch from another branch's stored session, at the last
+ * reply both histories share.
+ *
+ * Two conversations forked from one history keep the replies before the fork
+ * and diverge after it. The stored session (the other branch's) holds those
+ * replies under their SDK UUIDs, so a fork at the incoming history's last
+ * assistant message holds exactly the history up to it, and the user content
+ * after it is delivered as the new turn (getLastUserMessage). That is undo
+ * without its shrink rule: the stored session may have gone further, since
+ * nothing after the rollback point is resumed.
+ *
+ * Undefined unless that assistant message lies inside the verified prefix,
+ * has a UUID, and is followed only by user messages without tool results (a
+ * tool result belongs to a pending tool call, which only the passthrough
+ * checkpoint delivers structured).
+ */
+export function branchForkLineage(
+  cached: SessionState,
+  messages: Array<{ role: string; content: any }>,
+): LineageResult | undefined {
+  if (!cached.lineageHash || !cached.messageHashes?.length) return undefined
+  let last = messages.length - 1
+  while (last >= 0 && messages[last]!.role !== "assistant") last--
+  const tail = messages.slice(last + 1)
+  const userText = (content: unknown) => !Array.isArray(content)
+    || content.every(block => (block as { type?: unknown } | null)?.type !== "tool_result")
+  if (last < 0 || tail.length === 0 || !tail.every(m => m.role === "user" && userText(m.content))) return undefined
+  const prefixOverlap = measurePrefixOverlap(cached.messageHashes, computeMessageHashes(messages.slice(0, last + 1)))
+  const rollbackUuid = cached.sdkMessageUuids?.[last]
+  if (prefixOverlap <= last || !rollbackUuid) return undefined
+  return { type: "undo", session: cached, prefixOverlap: last + 1, rollbackUuid }
+}
+
 // --- Regrouped user messages ---
 
 /** Digest of a user text block that is empty once system reminders are

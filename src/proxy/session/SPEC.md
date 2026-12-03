@@ -298,7 +298,76 @@ marked interrupted (`interruptCandidateOf` skips it): the marking keeps the
 durable mapping's hashes, which are in stored positions. It evicts, and the
 next request replays, as main's fresh replay of that turn would have.
 
+## Branches of a derived key
+
+A key Meridian derives itself (the chat route's `tool-loop:` key, see
+`deriveToolLoopSessionId`) cannot tell a forked conversation's parent from its
+child: both carry the same opening and first tool call. With one mapping and
+one turn lease per key, each branch's turn replaced the mapping the other
+resumed, every later turn of either replayed the whole history, and each waited
+out the other's turn.
+
+Such a key names `SESSION_BRANCH_SLOTS` (4) slots, the key itself and
+`<key>~1`…`~3`, each an ordinary mapping with its own turn lease. The chat
+route picks the slot (`routeSessionBranch`, `cache.ts`) before any await, so a
+request arriving meanwhile sees it taken:
+
+- a request extending the history last routed to a busy slot is that branch's
+  next turn: it queues behind its own previous turn, as before (of several,
+  the slot whose last route it extends furthest);
+- otherwise the slot whose session it continues, holding the most of it;
+- if a turn is in flight there, that turn is another branch's: the request
+  takes an idle slot and resumes the continued session from a copy of its
+  mapping, unless its history holds a reply after that session's own (a resume
+  delta drops assistant messages, so it replays instead);
+- otherwise an idle slot, forked from the slot holding the most of the history
+  at a reply both share: an undo of that slot's session (a tool result
+  included), or the request's last assistant message (branch point below); or
+  replayed fresh. Another branch's mapping is never evicted.
+
+An idle slot is an empty one, else the least recently used. With every slot
+busy the base key is used and the request waits, as before.
+
+A conversation that never forked sends the next turn of an idle slot 0: that
+slot alone settles it (one mapping read, the lineage check and the hash the
+route records, ~1.5 ms on an 800 KB history), and the other slots are not read.
+Each slot's mapping is read under the account its turn runs on: the pinned
+profile, the slot's sticky assignment, or the active one; under pool routing
+the account is picked at dispatch, so every account's copy is read.
+
+A scoped subagent turn (`x-opencode-agent-mode: subagent` with an agent name)
+is keyed `<key>#<agent>` inside and keeps the single key.
+
+A request that resumes another slot's session first copies that mapping into
+its own slot (`copySessionMapping`) and then runs as any turn there: lineage,
+generation fences, transcript attach and publication all read its own mapping,
+and the source slot is never written. The copy also pins the source transcript
+durably. Like an auxiliary fork, the turn leases its fork target alone, since
+the source's branch may be running a turn on that transcript; the copy is the
+request's own write, not a lost commit race.
+
+**Branch point.** `branchForkLineage` (pure) forks a stored session at the
+request's last assistant message when that message lies in the verified prefix,
+has an SDK UUID, and is followed only by user messages without tool results
+(those belong to a pending call, which only the passthrough checkpoint delivers
+structured). It is undo without the shrink rule: nothing after the rollback
+point is resumed, so the stored session may have gone further. Applied only to
+a copied mapping, so the first request of a fork reads the shared prefix from
+cache instead of replaying it; single-branch lineage is unchanged.
+
+Header keys are not branched: a client that sends its own session id names the
+conversation, and distinct ids already get distinct mappings and leases.
+
 ## Known limitations
+
+- **Branch routing is process-local.** Busy slots and the history last routed
+  to each are this process's memory. Another process serving the same derived
+  key sees no turn in flight and may route a sibling to the busy slot, which
+  then waits and replays as before. A fifth concurrent branch reuses the least
+  recently used idle slot, so the branch that held it replays next time.
+- **A new branch slot picks its account afresh** under pool and sticky routing
+  (each slot is its own route and assignment key). When that is not the source
+  slot's account the copy finds nothing there and the turn replays fresh.
 
 - **Container host identity.** Inside containers the derived `hostId` changes on
   restart, and containers built from one image share a baked `machine-id`, so

@@ -87,6 +87,7 @@ const { resetProcessSdkSemaphoreForTests } = await import("../proxy/concurrency"
 const { telemetryStore } = await import("../telemetry")
 const { setSessionStoreDir, storeSharedSession, readSessionStoreSnapshot } = await import("../proxy/sessionStore")
 const { processSessionTurns } = await import("../proxy/session/turnCoordinator")
+const { SESSION_BRANCH_SLOTS, sessionBranchKey } = await import("../proxy/session/cache")
 const { computeLineageHash, computeMessageHashes, verifyLineage } = await import("../proxy/session/lineage")
 const { deriveToolLoopSessionId, openAiAdapter } = await import("../proxy/adapters/openai")
 const { claudeCodeSessionKey } = await import("../proxy/adapters/claudecode")
@@ -1247,7 +1248,11 @@ describe("SDK and Session concurrency coordination", () => {
       translateOpenAiToAnthropic({ messages: loser } as never, { preserveConversationHistory: true })!.messages,
     )
 
+    // Every branch slot of the key is busy, so the loser queues on the key
+    // itself rather than taking a slot of its own (routeSessionBranch).
     const lease = await processSessionTurns.acquire(`session:${derivedKey}`)
+    const branchLeases = await Promise.all(Array.from({ length: SESSION_BRANCH_SLOTS - 1 },
+      (_, index) => processSessionTurns.acquire(`session:${sessionBranchKey(derivedKey!, index + 1)}`)))
     const arrival = observeTurnArrival(derivedKey!)
     const loserP = app.fetch(chatRequest(loser))
     try { await arrival.arrived } finally { arrival.restore() }
@@ -1270,6 +1275,7 @@ describe("SDK and Session concurrency coordination", () => {
     const loserControl = await waitForControl(0)
     loserControl.release()
     expect((await loserP).status).toBe(200)
+    for (const branchLease of branchLeases) branchLease.release()
     // Neither resumed nor rolled back: the committed session is left alone, and
     // the loser replays its own body instead of being refused or rewinding.
     expect(capturedParams[0]?.options?.resume).toBeUndefined()
