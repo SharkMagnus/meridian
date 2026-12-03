@@ -285,13 +285,14 @@ function chatRequest(messages: unknown[]): Request {
   })
 }
 
-function observeTurnArrival(sessionId: string) {
+/** `branches` also counts a turn on one of a derived key's branch slots. */
+function observeTurnArrival(sessionId: string, { branches = false } = {}) {
   let markArrived = () => {}
   const arrived = new Promise<void>(resolve => { markArrived = resolve })
   const acquire = processSessionTurns.acquire.bind(processSessionTurns)
   const observer = spyOn(processSessionTurns, "acquire").mockImplementation((key, signal) => {
     const pending = acquire(key, signal)
-    if (key === `session:${sessionId}`) markArrived()
+    if (key === `session:${sessionId}` || (branches && key.startsWith(`session:${sessionId}~`))) markArrived()
     return pending
   })
   return { arrived, restore: () => observer.mockRestore() }
@@ -1247,8 +1248,10 @@ describe("SDK and Session concurrency coordination", () => {
       translateOpenAiToAnthropic({ messages: loser } as never, { preserveConversationHistory: true })!.messages,
     )
 
+    // The loser finds the key's slot busy with a turn whose history it does
+    // not extend, so it may take a branch slot of its own instead of queueing.
     const lease = await processSessionTurns.acquire(`session:${derivedKey}`)
-    const arrival = observeTurnArrival(derivedKey!)
+    const arrival = observeTurnArrival(derivedKey!, { branches: true })
     const loserP = app.fetch(chatRequest(loser))
     try { await arrival.arrived } finally { arrival.restore() }
 

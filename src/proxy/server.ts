@@ -152,7 +152,7 @@ import { translateOpenAiToAnthropic, translateAnthropicToOpenAi, buildModelList,
 import { normalizeJcodeSessionId } from "./adapters/jcode"
 import { extractLettaConversationId, LETTA_CONVERSATION_HEADER } from "./adapters/letta"
 import { isClaudeCodeClient } from "./adapters/claudecode"
-import { openAiAdapter, deriveToolLoopSessionId, SYNTHESIZED_SESSION_HEADER } from "./adapters/openai"
+import { openAiAdapter, deriveToolLoopSessionId, SYNTHESIZED_SESSION_HEADER, SESSION_BRANCH_SOURCE_HEADER } from "./adapters/openai"
 import { translateResponsesToAnthropic, translateAnthropicToResponses, createResponsesSseTranslator, reasoningRequested, buildResponsesToolAliases, resolveCodexThreadIdentity, type ResponsesRequest, type AnthropicSseEvent as ResponsesAnthropicSseEvent } from "./openaiResponses"
 import { flattenAssistantContent, normalizeStructuredUserContent, replayToolResultHeader, frameStructuredReplay, coalesceStructuredUserMessages, coalesceTrailingSystemReminders, layoutReplayBlocks, type ReplayPart } from "./replay"
 import { unstreamedAssistantBlockFrames } from "./unstreamedAssistant"
@@ -275,6 +275,8 @@ import {
   warnHeaderlessToolLoopOnce,
   markSessionInterrupted,
   takeInterruptedTurn,
+  routeSessionBranch,
+  copySessionMapping,
   type PrioritySessionPublication,
 } from "./session/cache"
 import {
@@ -1202,6 +1204,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   // exempted by a per-instance token rather than a fixed header name, so the
   // exemption can never be claimed from the wire.
   const internalHopToken = randomUUID()
+  /** Branch slots routed to on the chat path whose turn lease is not yet requested. */
+  const pendingBranchRoutes = new Set<string>()
   /** Which error envelope a public route speaks. */
   type ErrorShape = "anthropic" | "openai"
   const errorEnvelope = (shape: ErrorShape, type: string, message: string) =>
@@ -3496,8 +3500,10 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           // holds the writer lease on the same source. The fork only reads the
           // source (the SDK copies it into the target), so it leases its target
           // alone; this process's GC pin (prepareManagedFork) keeps the source.
+          // A branch resuming another branch's session from a copied mapping
+          // is the same shape, and the copy pins the source durably as well.
           const locators = [
-            requestMeta.auxiliaryRequest ? undefined : managedForkSource,
+            requestMeta.auxiliaryRequest || copiedBranchGeneration ? undefined : managedForkSource,
             managedForkTarget,
           ].filter((locator): locator is TranscriptLocator => locator !== undefined)
           return [...new Map(
@@ -3755,6 +3761,20 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         const isIndependentSession = independentCause !== undefined
         // Once per process: the operator cannot see this in success metrics.
         if (independentCause === "headerless-tool-result") warnHeaderlessToolLoopOnce(adapter.name)
+        // A request the chat route sent to a branch slot of its own resumes
+        // another slot's session (routeSessionBranch): copy that mapping here
+        // first, so this turn resumes it and publishes under its own slot,
+        // leaving the source to the branch it belongs to.
+        const branchSource = !isIndependentSession && profileSessionId
+          && c.req.header("x-meridian-internal-hop") === internalHopToken
+          ? c.req.header(SESSION_BRANCH_SOURCE_HEADER)
+          : undefined
+        const copiedBranchGeneration = branchSource && durableMappingKey
+          ? await inDurableOrder(async () => {
+            assertDurableWritesAllowed()
+            return copySessionMapping(mappingKeyOn(profile.id, branchSource), durableMappingKey)
+          })
+          : false
         const durableMappingAtTurn = durableMappingKey
           ? lookupSharedSessionResult(durableMappingKey)
           : { status: "missing" as const }
@@ -3804,9 +3824,12 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         // Marking that turn rewrote the mapping after this request arrived. That
         // is the stopped turn's own cleanup, not a competing commit, so waiting
         // it out is not a lost race.
-        const advancedAcrossProcesses = arrivalRevision !== undefined
-          ? arrivalRevision !== currentDurableRevision && !waitedOutOwnInterruption(arrivalRevision, interruptedClaim)
-          : durableMappingAtTurn.status === "found"
+        // So is this request's own branch copy.
+        const advancedAcrossProcesses = copiedBranchGeneration && copiedBranchGeneration === currentDurableRevision
+          ? false
+          : arrivalRevision !== undefined
+            ? arrivalRevision !== currentDurableRevision && !waitedOutOwnInterruption(arrivalRevision, interruptedClaim)
+            : durableMappingAtTurn.status === "found"
         // An auxiliary request is still independent: it never takes the turn
         // lease, publishes or invalidates the mapping. An adapter whose side
         // calls share the conversation's system prompt and tools
@@ -3830,7 +3853,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         let lineageResult: LineageResult = auxiliaryResume
           ?? (isIndependentSession
             ? { type: "diverged", reason: "independent-request" }
-            : lookupSession(profileSessionId, lineageMessages, profileScopedCwd))
+            : lookupSession(profileSessionId, lineageMessages, profileScopedCwd, {
+              branchFork: Boolean(copiedBranchGeneration),
+            }))
         // The stored mapping withholds its resume proof while it is
         // interrupted. Restore it only when this request adds nothing but user
         // content to what the session holds; otherwise the client kept output
@@ -12042,6 +12067,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       "Content-Type": "application/json",
       "x-meridian-agent": adapterName,
     }
+    let branchRoute: ReturnType<typeof routeSessionBranch> | undefined
     if (jcodeSessionId) {
       internalHeaders["x-jcode-session"] = jcodeSessionId
     } else if (lettaConversationId) {
@@ -12072,9 +12098,27 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       // A derived key has no header of its own to copy. Hand it to the inner
       // hop through the affinity header the adapter already reads, and mark it
       // as synthesized so the concurrency guard keeps its failure mode soft.
+      //
+      // NOTE: agent-specific (OpenAI). A client that forks its conversation
+      // derives this one key for parent and child alike, so the key names a
+      // set of branch slots and the request takes its branch's slot: its own
+      // mapping and turn lease (routeSessionBranch). Routed here, before any
+      // await, so a request arriving meanwhile sees the slot as taken.
       if (toolLoopSessionId !== undefined) {
-        internalHeaders["x-session-affinity"] = toolLoopSessionId
+        const explicitProfile = c.req.header("x-meridian-profile")?.trim()
+        // Unscoped too: a request with no profile configured runs as "default".
+        const profileIds = new Set(["default", ...getEffectiveProfiles(finalConfig.profiles).map(profile => profile.id)])
+        if (explicitProfile) profileIds.add(explicitProfile)
+        branchRoute = routeSessionBranch(
+          toolLoopSessionId,
+          openAiAdapter.canonicalizeMessagesForLineage?.(anthropicBody.messages) ?? anthropicBody.messages,
+          slot => [...profileIds].map(profileId => mappingKeyOn(profileId, slot)),
+          slot => pendingBranchRoutes.has(slot) || processSessionTurns.isActive(`session:${slot}`),
+        )
+        pendingBranchRoutes.add(branchRoute.key)
+        internalHeaders["x-session-affinity"] = branchRoute.key
         internalHeaders[SYNTHESIZED_SESSION_HEADER] = "1"
+        if (branchRoute.source) internalHeaders[SESSION_BRANCH_SOURCE_HEADER] = branchRoute.source
       }
     }
     const requestedProfile = c.req.header("x-meridian-profile")
@@ -12091,7 +12135,13 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       body: JSON.stringify(anthropicBody),
       signal: c.req.raw.signal,
     })
-    const internalRes = await app.fetch(internalReq)
+    let internalRes: Response
+    try {
+      internalRes = await app.fetch(internalReq)
+    } finally {
+      // The inner hop holds or queues for the slot's turn lease by now.
+      if (branchRoute) pendingBranchRoutes.delete(branchRoute.key)
+    }
 
     if (!internalRes.ok) return relayInnerError(internalRes, "anthropic")
 

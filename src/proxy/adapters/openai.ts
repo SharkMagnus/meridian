@@ -58,6 +58,13 @@ export const openAiAdapter: AgentAdapter = {
 export const SYNTHESIZED_SESSION_HEADER = "x-meridian-synthesized-session"
 
 /**
+ * Names, on an internal hop with a synthesized key, the branch slot whose
+ * session the request resumes when it was routed to another slot (see
+ * routeSessionBranch). Honoured only with the per-instance internal-hop token.
+ */
+export const SESSION_BRANCH_SOURCE_HEADER = "x-meridian-branch-source"
+
+/**
  * Narrow an unknown value to a plain object, the same guard `opencode.ts`
  * carries; adapters stay self-contained
  * rather than reaching into another adapter's module.

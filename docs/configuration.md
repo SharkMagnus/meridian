@@ -1112,6 +1112,13 @@ behalf — the derived id is Meridian's own inference, so an unsettled tool
 checkpoint resumes rather than being rebuilt, and a lost concurrency race
 replays rather than returning a hard `400`.
 
+A client that forks a conversation derives the same `tool-loop:<hash>` for the
+copy as for the original. Meridian keeps up to four branches under a derived
+key (`tool-loop:<hash>~1` and so on), each with its own resumable session and
+turn lease, and starts a new branch from the session it forked from rather than
+replaying it. A client that can send its own session id per conversation gets
+the same independence directly.
+
 The bypass still governs everywhere else. A headerless round with no tool-call
 to anchor on, and a headerless round on any other transport, still runs fresh.
 That is deliberate. Those rounds all collapse onto the same `(first user
